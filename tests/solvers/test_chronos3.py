@@ -1,6 +1,5 @@
 """Tests for the Chronos3 solver wiring (no model load required)."""
 
-import json
 from pathlib import Path
 
 import numpy as np
@@ -10,7 +9,6 @@ import torch
 from benchopt.benchmark import Benchmark
 
 from benchmark_utils.covariates import Covariates, TextContext, labelled_text
-from benchmark_utils.gift_eval_ctx import effects_text
 
 BENCHMARK_DIR = Path(__file__).parents[2]
 
@@ -56,51 +54,6 @@ class FakeTextPipeline:
         return [torch.full((1, prediction_length, 9), -1.0) for _ in inputs], None
 
 
-def effects(history, events):
-    macro = '{"trend": [], "seasonality": null, "level_range": [10, 150]}'
-    text = effects_text(macro, json.dumps(events), history)
-    return Covariates(text=[TextContext(np.array([len(history)]), [text])])
-
-
-def test_chronos3_reads_the_structured_effects():
-    solver = Solver.get_instance()
-    solver.model, solver.meta = FakeTextPipeline(), {"freq": "H"}
-    history = np.concatenate([np.linspace(0.0, 100.0, 99), [50.0]]).astype(np.float32)
-    shift = dict(family="mean_shift", subtype=None, direction="up", start=1, end=2)
-    inputs = [torch.from_numpy(history[:, None])] * 4
-    covariates = [
-        effects(history, [shift | {"intensity": 120.0}]),
-        Covariates(),  # no text
-        effects(history, []),
-        Covariates(text=[TextContext(np.array([100]), ["Prices rose."])]),
-    ]
-    out = solver.forecast_batch(inputs, covariates, prediction_length=3)
-    # Floor, ceiling and the shift; floor and ceiling; the rest without text.
-    assert [o.shape for o in out] == [(3, 1, 9)] * 4
-    assert [float(o[0, 0, 0]) for o in out] == [3.0, -1.0, 2.0, -1.0]
-    np.testing.assert_allclose(out[0][:, 0, 4], [3.0, 3.1, 3.2])
-    assert solver.model.plain == [2]
-    (texts,) = solver.model.texts
-    assert texts.prediction_length == 3 and len(texts.items) == 2
-    (shifted,) = [s for s in texts.items["00000000"].statements if s.value_hints]
-    assert shifted.type == "level_shift" and shifted.episodes == ((1, 2),)
-    assert shifted.value_hints == (120.0,)
-    assert len(solver.model.frames[0]) == 200
-
-
-def test_chronos3_text_falls_back():
-    history = np.concatenate([np.linspace(0.0, 100.0, 99), [50.0]]).astype(np.float32)
-    inputs, covariates = [torch.from_numpy(history[:, None])], [effects(history, [])]
-    for kwargs, horizon in (
-        (dict(use_text=False), 3),
-        (dict(), 65),  # beyond one pass of 4 patches of 16
-    ):
-        solver = Solver.get_instance(**kwargs)
-        solver.model, solver.meta = FakeTextPipeline(), {"freq": "H"}
-        solver.forecast_batch(inputs, covariates, prediction_length=horizon)
-        assert solver.model.plain == [1] and not solver.model.texts
-
-
 class FakeTranslator:
     """Gives every item one statement, as a ``Translator`` would."""
 
@@ -143,10 +96,15 @@ def test_chronos3_translates_dated_free_text():
     solver.forecast_batch(inputs, covariates, prediction_length=2)
     assert len(solver.model.benchmark_translator.calls) == 1
 
-    off = Solver.get_instance()
-    off.model, off.meta = FakeTextPipeline(), {"freq": "W"}
-    off.forecast_batch(inputs, covariates, prediction_length=2)
-    assert off.model.plain == [3] and not off.model.texts
+    # Without a translator, and beyond one pass of 4 patches of 16: no text.
+    for kwargs, horizon in ((dict(), 2), (dict(translator="anthropic"), 65)):
+        off = Solver.get_instance(**kwargs)
+        off.model, off.meta = FakeTextPipeline(), {"freq": "W"}
+        off.model.benchmark_translator = FakeTranslator()
+        off.model.benchmark_translations = {}
+        off.forecast_batch(inputs, covariates, prediction_length=horizon)
+        assert off.model.plain == [3] and not off.model.texts
+        assert not off.model.benchmark_translator.calls
 
 
 @pytest.fixture

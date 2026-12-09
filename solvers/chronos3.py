@@ -14,22 +14,18 @@ Chronos-2: see :class:`benchmark_utils.chronos.ChronosSolver`.
 Text
 ----
 A Chronos-3 checkpoint can be steered by text, but only reads statements in
-fixed sentence forms. A univariate window without numerical covariates uses
-its ``covariates.text`` in one of two ways:
+fixed sentence forms. An LLM, upstream's ``Translator``, writes the text of a
+window as such statements when ``translator`` names where to call it:
+``"anthropic"`` for the Claude API (:mod:`benchmark_utils.chronos3_translator`,
+with ``ANTHROPIC_API_KEY``) or ``"aws"`` for Amazon Bedrock (upstream's
+``BedrockTranslator``, with the AWS credentials of boto3). ``translator_model``
+is the model id there; None takes Claude Opus 5.5, which upstream evaluated
+its translations with. Off by default (``translator=None``).
 
-- The structured effects of GIFT-Eval-CTX are turned into statements by rule
-  (:mod:`benchmark_utils.gift_eval_ctx`), without an LLM. ``use_text=False``
-  turns this off.
-- Any other text that comes with the dates of its series (Context is Key; a
-  text of several named fields is given as these fields) is
-  written as statements by an LLM, upstream's ``Translator``, when
-  ``translator`` names where to call it: ``"anthropic"`` for the Claude API
-  (:mod:`benchmark_utils.chronos3_translator`, with ``ANTHROPIC_API_KEY``) or
-  ``"aws"`` for Amazon Bedrock (upstream's ``BedrockTranslator``, with the AWS
-  credentials of boto3). ``translator_model`` is the model id there; None
-  takes Claude Opus 5.5, which upstream evaluated its translations with. The
-  latest text known at the cutoff is translated, one billed request per
-  window. Off by default (``translator=None``).
+Text is read for a univariate window without numerical covariates whose
+``covariates.text`` comes with the dates of its series (Context is Key; a text
+of several named fields is given as these fields). The latest text known at
+the cutoff is translated, one billed request per window.
 
 The translator is loaded with the model in ``set_objective`` (untimed), so a
 missing package or credential shows before any forecast. With text, upstream
@@ -45,12 +41,10 @@ References
 import pandas as pd
 import torch
 from chronos import Chronos3Pipeline
-from chronos.chronos3.text import ForecastTexts, ItemTranslation, Statement
+from chronos.chronos3.text import ForecastTexts
 
 from benchmark_utils.chronos import ChronosSolver
 from benchmark_utils.covariates import text_fields
-from benchmark_utils.forecasting_constants import safe_freq
-from benchmark_utils.gift_eval_ctx import chronos3_statements, parse_effects
 
 # Where a translator calls its LLM, and the model it asks by default.
 TRANSLATORS = {
@@ -92,8 +86,6 @@ class Solver(ChronosSolver):
         Checkpoint: "tiny", "mini", "small", "base" or "large".
     cross_learning : bool
         Share information across the series of a batch.
-    use_text : bool
-        Read the structured effects of a GIFT-Eval-CTX window.
     translator : str or None
         ``"anthropic"`` or ``"aws"``: where an LLM translates the free text of
         a window; None for no translation.
@@ -105,7 +97,6 @@ class Solver(ChronosSolver):
 
     parameters = {
         "size": ["base"],
-        "use_text": [True],
         "translator": [None],
         "translator_model": [None],
     }
@@ -141,10 +132,10 @@ class Solver(ChronosSolver):
         # Without dtype, the pipeline keeps the float16 checkpoint on CUDA.
         return Chronos3Pipeline.from_pretrained(self.model_id, device_map=device)
 
-    def _text_plan(self, inp, cov, prediction_length):
-        """How a window reads its text: ``("rules", statements)``,
-        ``("llm", text, timestamps)`` or None for no text."""
-        if inp.shape[1] != 1:
+    def _text_plan(self, inp, cov):
+        """The text a window is forecast with, and the dates of the window;
+        None for no text."""
+        if self.translator is None or inp.shape[1] != 1:
             return None
         context = getattr(cov, "text", None)
         if context is None or not len(context[0]):
@@ -152,19 +143,9 @@ class Solver(ChronosSolver):
         if cov.hist_covars is not None or cov.future_covars is not None:
             return None
         context = context[0]
-        effects = parse_effects(context.texts[-1])
-        if effects is not None:
-            if not self.use_text:
-                return None
-            history = inp[:, 0].numpy()
-            statements = tuple(
-                Statement(**fields)
-                for fields in chronos3_statements(effects, history, prediction_length)
-            )
-            return ("rules", statements) if statements else None
-        if self.translator is None or context.timestamps is None:
+        if context.timestamps is None:
             return None
-        return ("llm", context.texts[-1], context.timestamps[: len(inp)])
+        return context.texts[-1], context.timestamps[: len(inp)]
 
     def _translate(self, frame, texts, prediction_length):
         """The ``ForecastTexts`` of dated windows, asking the LLM once per
@@ -201,43 +182,28 @@ class Solver(ChronosSolver):
 
     def _forecast_with_text(self, inputs, plans, prediction_length):
         """Forecast univariate windows with their text through predict_df."""
-        freq = safe_freq(self.meta.get("freq"))
-        dated = plans[0][0] == "llm"
-        frames, items, texts = [], {}, {}
-        for i, (inp, plan) in enumerate(zip(inputs, plans)):
+        frames, texts = [], {}
+        for i, (inp, (text, timestamps)) in enumerate(zip(inputs, plans)):
             item_id = f"{i:08d}"
-            if dated:
-                timestamps, texts[item_id] = pd.DatetimeIndex(plan[2]), plan[1]
-            else:
-                timestamps = pd.date_range("2000-01-01", periods=len(inp), freq=freq)
-                items[item_id] = ItemTranslation(timestamps[-1], plan[1])
+            texts[item_id] = text
             frames.append(
                 pd.DataFrame(
                     {
                         "item_id": item_id,
-                        "timestamp": timestamps,
+                        "timestamp": pd.DatetimeIndex(timestamps),
                         "target": inp[:, 0].numpy(),
                     }
                 )
             )
         frame = pd.concat(frames, ignore_index=True)
-        if dated:
-            forecast_texts = self._translate(frame, texts, prediction_length)
-            freq = forecast_texts.freq
-        else:
-            forecast_texts = ForecastTexts(
-                freq=freq,
-                prediction_length=prediction_length,
-                text_version=self.model.model.text_config.text_version,
-                items=items,
-            )
+        forecast_texts = self._translate(frame, texts, prediction_length)
         with torch.no_grad():
             forecast = self.model.predict_df(
                 frame,
                 prediction_length=prediction_length,
                 quantile_levels=list(self.quantile_levels),
                 batch_size=self.batch_size,
-                freq=freq,
+                freq=forecast_texts.freq,
                 text=forecast_texts,
             )
         columns = [str(q) for q in self.quantile_levels]
@@ -246,30 +212,26 @@ class Solver(ChronosSolver):
         return [torch.from_numpy(v.copy()) for v in values]
 
     def forecast_batch(self, inputs, covariates, prediction_length):
-        plans = [
-            self._text_plan(inp, cov, prediction_length)
-            for inp, cov in zip(inputs, covariates)
-        ]
+        plans = [self._text_plan(inp, cov) for inp, cov in zip(inputs, covariates)]
         if any(plans):
             limit = self.model.max_output_patches * self.model.model_output_patch_size
             if prediction_length > limit:
                 plans = [None] * len(inputs)
-        # Windows with rule statements, with text to translate and without
-        # text are forecast apart: they differ in their timestamps, and with
-        # text in a call upstream drops cross-learning for all of its items.
+        # Windows with and without text are forecast apart: with text in a
+        # call upstream drops cross-learning for all of its items.
         outputs = [None] * len(inputs)
-        for kind in ("rules", "llm", None):
-            idx = [i for i, plan in enumerate(plans) if (plan and plan[0]) == kind]
+        for with_text in (True, False):
+            idx = [i for i, plan in enumerate(plans) if (plan is not None) == with_text]
             if not idx:
                 continue
             batch = [inputs[i] for i in idx]
-            if kind is None:
-                forecasts = self._forecast(
-                    batch, [covariates[i] for i in idx], prediction_length
-                )
-            else:
+            if with_text:
                 forecasts = self._forecast_with_text(
                     batch, [plans[i] for i in idx], prediction_length
+                )
+            else:
+                forecasts = self._forecast(
+                    batch, [covariates[i] for i in idx], prediction_length
                 )
             for i, forecast in zip(idx, forecasts):
                 outputs[i] = forecast
